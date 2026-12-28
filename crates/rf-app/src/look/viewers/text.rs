@@ -153,18 +153,27 @@ pub(crate) fn syntax_highlight(path: &Path, text: &str, dark: bool) -> Option<Sp
 
 impl TextView {
     fn new(path: &Path, cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Top, px(400.));
-        let mut v = Self { file: None, error: None, list, spans: Default::default(), _tasks: Vec::new(), hoff: 0., cols: Default::default(), view_w: Default::default(), sel: None, dragging: false, copying: None };
         match TextFile::open(path) {
-            Ok(f) => {
-                let f = Arc::new(f);
-                v.file = Some(f.clone());
-                v.index(f.clone(), cx);
-                if f.len() <= HIGHLIGHT_MAX {
-                    v.highlight(path, cx);
-                }
+            Ok(f) => Self::from_file(path, Arc::new(f), cx),
+            Err(e) => {
+                let mut v = Self::empty();
+                v.error = Some(e.to_string());
+                v
             }
-            Err(e) => v.error = Some(e.to_string()),
+        }
+    }
+
+    fn empty() -> Self {
+        let list = ListState::new(0, ListAlignment::Top, px(400.));
+        Self { file: None, error: None, list, spans: Default::default(), _tasks: Vec::new(), hoff: 0., cols: Default::default(), view_w: Default::default(), sel: None, dragging: false, copying: None }
+    }
+
+    pub(crate) fn from_file(path: &Path, f: Arc<TextFile>, cx: &mut Context<Self>) -> Self {
+        let mut v = Self::empty();
+        v.file = Some(f.clone());
+        v.index(f.clone(), cx);
+        if f.len() <= HIGHLIGHT_MAX {
+            v.highlight(path, cx);
         }
         v
     }

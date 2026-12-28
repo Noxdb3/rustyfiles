@@ -61,6 +61,7 @@ enum PreviewText {
 pub struct Preview {
     target: Option<(PathBuf, Entry)>,
     text: Option<(PathBuf, PreviewText)>,
+    stream_text: Option<(PathBuf, Entity<crate::look::viewers::text::TextView>)>,
     /// The code colours of the text above, made off the UI thread by the same highlighter the Space preview uses
     /// (issue 3679). None while they are on their way and for a file that is not code.
     spans: Option<(PathBuf, std::sync::Arc<crate::look::viewers::text::Spans>)>,
@@ -73,6 +74,7 @@ pub struct Preview {
     size_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     images: Entity<ImageCache>,
     _task: Option<Task<()>>,
+    _stream_text_task: Option<Task<()>>,
     /// Extension → Windows preview-handler lookup result (`None` while looked up off the UI thread).
     handlers: std::collections::HashMap<String, Option<rf_win::preview_host::HandlerLookup>>,
     /// The pane's scrolling, for its scrollbar (issue 401: a long list of details went under the pane's edge with nothing to show
@@ -361,6 +363,17 @@ fn is_text_like(e: &Entry) -> bool {
     )
 }
 
+fn should_stream_text_preview(e: &Entry, in_archive: bool) -> bool {
+    !in_archive
+        && !e.is_dir()
+        && !e.is_cloud_placeholder()
+        && e.size > TEXT_LIMIT as u64
+        && !is_markdown(e)
+        && !is_table(e)
+        && !e.ext.eq_ignore_ascii_case("ts")
+        && is_text_like(e)
+}
+
 /// Separated values, shown as a table (the user, 2026-12-10: "our preview pane doesn't support CSV": it showed the raw lines).
 fn is_table(e: &Entry) -> bool {
     matches!(&*e.ext, "csv" | "tsv" | "tab" | "psv")
@@ -476,6 +489,7 @@ impl Preview {
         Self {
             target: None,
             text: None,
+            stream_text: None,
             pdf: None,
             spans: None,
             folder_size: None,
@@ -485,6 +499,7 @@ impl Preview {
             size_cancel: Default::default(),
             images,
             _task: None,
+            _stream_text_task: None,
             handlers: Default::default(),
             scroll: ScrollHandle::new(),
             host: None,
@@ -668,6 +683,7 @@ impl Preview {
         let pdf = self.own_pdf(real.as_ref(), &e, p.hover, cx);
         let handler = pdf.is_none() && !self.is_hidden() && real.is_some() && self.wants_handler(&path, &e, cx);
         let text = self.text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, t)| t.clone());
+        let stream_text = self.stream_text.as_ref().filter(|(tp, _)| *tp == path).map(|(_, view)| view.clone());
         // audio / video: our player, as in the pane
         let playable = !handler && self.playable(&path, &e);
         let video = matches!(cat, Category::Video);
@@ -705,6 +721,14 @@ impl Preview {
                     )
                     .size_full(),
                 )
+                .into_any_element()
+        } else if let Some(view) = stream_text {
+            self.hide_host();
+            div()
+                .id("ql-text-stream")
+                .size_full()
+                .rounded(theme::RADIUS_SM)
+                .child(view)
                 .into_any_element()
         } else if let Some(text) = text {
             self.hide_host();
@@ -1590,6 +1614,8 @@ impl Preview {
         self.pdf = None;
         self._autoplay_task = None;
         self._task = None;
+        self._stream_text_task = None;
+        self.stream_text = None;
         self.ts_video = None;
         self.spans = None;
         self.media = None;
@@ -1605,6 +1631,36 @@ impl Preview {
         // by the path alone (no disk access on the UI thread): a parent named like an archive
         let in_archive = self.target.as_ref().is_some_and(|(path, _)| path.ancestors().skip(1).any(|a| a.as_os_str().len() > 3 && crate::archive_view::is_browsable(a)));
         self.in_archive = in_archive;
+        if let Some(path) = self
+            .target
+            .as_ref()
+            .filter(|(_, entry)| should_stream_text_preview(entry, in_archive))
+            .map(|(path, _)| path.clone())
+        {
+            let read_path = path.clone();
+            let work = cx.background_spawn(async move {
+                read_text_head(&read_path)?;
+                rf_core::textload::TextFile::open(&read_path)
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| {
+                        log::warn!("preview: could not open streaming text preview {}: {error}", read_path.display());
+                    })
+                    .ok()
+            });
+            self._stream_text_task = Some(cx.spawn(async move |this, cx| {
+                if let Some(file) = work.await {
+                    let _ = this.update(cx, |view, cx| {
+                        if view.target.as_ref().is_some_and(|(current, _)| current == &path) {
+                            let text_view = cx.new(|cx| {
+                                crate::look::viewers::text::TextView::from_file(&path, file, cx)
+                            });
+                            view.stream_text = Some((path, text_view));
+                            cx.notify();
+                        }
+                    });
+                }
+            }));
+        }
         if let Some((path, e)) = &self.target {
             let p = path.clone();
             let work: Option<Task<Option<Extra>>> = if e.is_cloud_placeholder() {
@@ -2203,7 +2259,10 @@ impl Preview {
                 .into_any_element()
         };
         // a text file whose text is shown: no big type icon above it, the text takes the room (issue 800)
-        let text_only = !playable && !icons::has_thumbnail(&e) && self.text.as_ref().is_some_and(|(tp, _)| *tp == path);
+        let text_only = !playable
+            && !icons::has_thumbnail(&e)
+            && (self.text.as_ref().is_some_and(|(tp, _)| *tp == path)
+                || self.stream_text.as_ref().is_some_and(|(tp, _)| *tp == path));
         // A horizontal line under the picture starts a drag that makes the picture taller or shorter (issue 1133). Where the picture
         // fills the pane (no file details) there is no line: it already takes the pane's whole height.
         let resizable_picture = !fill && !text_only;
@@ -2237,7 +2296,18 @@ impl Preview {
                     .child(crate::rtl::display_text(&e.name)),
             );
 
-        if let Some((tp, text)) = &self.text {
+        if let Some((_, view)) = self.stream_text.as_ref().filter(|(tp, _)| *tp == path) {
+            col = col.child(
+                div()
+                    .id("preview-text-stream")
+                    .w_full()
+                    .h(px(if text_only { 640. } else { 360. }))
+                    .rounded(theme::RADIUS_SM)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(view.clone()),
+            );
+        } else if let Some((tp, text)) = &self.text {
             if *tp == path {
                 col = col.child(
                     div()
@@ -2965,6 +3035,24 @@ mod tests {
         assert_eq!(super::read_text_head(&be).as_deref(), Some("Merhaba dünya\nikinci"));
         assert_eq!(super::read_text_head(&bin), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_plain_text_uses_streaming_preview_without_changing_special_cases() {
+        use rf_core::{Entry, EntryKind, attrs};
+        let file = |name: &str, size: u64, flags: u32| Entry::new(name, EntryKind::File, size, 0, 0, flags);
+        let large = super::TEXT_LIMIT as u64 + 1;
+
+        assert!(super::should_stream_text_preview(&file("notes.txt", large, 0), false));
+        assert!(!super::should_stream_text_preview(&file("notes.txt", super::TEXT_LIMIT as u64, 0), false));
+        assert!(!super::should_stream_text_preview(&file("notes.md", large, 0), false));
+        assert!(!super::should_stream_text_preview(&file("rows.csv", large, 0), false));
+        assert!(!super::should_stream_text_preview(&file("stream.ts", large, 0), false));
+        assert!(!super::should_stream_text_preview(&file("notes.txt", large, attrs::RECALL_ON_DATA_ACCESS), false));
+        assert!(!super::should_stream_text_preview(&file("notes.txt", large, 0), true));
+
+        let folder = Entry::new("notes.txt", EntryKind::Dir, large, 0, 0, 0x10);
+        assert!(!super::should_stream_text_preview(&folder, false));
     }
 
     #[test]
